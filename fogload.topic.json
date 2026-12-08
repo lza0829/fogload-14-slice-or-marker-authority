@@ -1,0 +1,13 @@
+{
+  "nn": "14",
+  "stem": "14-slice-or-marker-authority",
+  "arms": [
+    "auth_memslice",
+    "auth_marker_line"
+  ],
+  "labels": {
+    "auth_memslice": "听内存切片",
+    "auth_marker_line": "听标记行"
+  },
+  "fixture": "sliceauth"
+}
