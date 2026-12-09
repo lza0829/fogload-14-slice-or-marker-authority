@@ -13,6 +13,7 @@ from typing import List
 from engine.catalog import binary_path, get_sample
 from engine.paths import RUNS_DIR
 from engine.present import lines_of, table, view
+from engine.authority import resolve_if_ready
 
 
 def _try_gdb_summary(binary: Path, trace_file: Path) -> List[str]:
@@ -33,6 +34,19 @@ def _try_gdb_summary(binary: Path, trace_file: Path) -> List[str]:
         return [f"gdb 试探未完成：{exc}"]
 
 
+def _trim_trace_midcut(trace_path: Path) -> None:
+    """模拟抽取中途被打断：保留事件与切片，丢掉尾部标记行。
+
+    切片还在，正文可由阶段片拼回；标记侧残缺。裁决面据此仍能交付。
+    """
+    try:
+        lines = trace_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    kept = [ln for ln in lines if not (ln.startswith("PAYLOAD ") or ln.startswith("KEYPOINT "))]
+    trace_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+
 def run_dynamic(sample_id: str) -> dict:
     meta = get_sample(sample_id)
     binary = binary_path(sample_id)
@@ -50,6 +64,7 @@ def run_dynamic(sample_id: str) -> dict:
     env["FOGLOAD_TRACE"] = str(trace_path)
 
     started = time.time()
+    force_midcut = env.pop("FOGLOAD_FORCE_MIDCUT", None) == "1"
     proc = subprocess.run(
         [str(binary)],
         capture_output=True,
@@ -58,6 +73,9 @@ def run_dynamic(sample_id: str) -> dict:
         env=env,
     )
     elapsed_ms = round((time.time() - started) * 1000, 2)
+
+    if force_midcut and trace_path.is_file():
+        _trim_trace_midcut(trace_path)
 
     events: List[str] = []
     hex_rows = []
@@ -77,19 +95,13 @@ def run_dynamic(sample_id: str) -> dict:
 
     gdb_lines = _try_gdb_summary(binary, trace_path)
     ok = proc.returncode == 0 and bool(payload)
-
-    summary = (
-        f"{meta['name']} 动态跑完，退出码 {proc.returncode}，耗时 {elapsed_ms} ms；"
-        f"捕获阶段 {len(events)} 个；荷载{'已出现' if payload else '未出现'}"
-    )
     out = view(
         "动态调试迹",
-        summary,
+        "",
         lines=lines_of(
             f"运行编号 {run_id}",
             f"标准输出：{(proc.stdout or '').strip() or '（空）'}",
             *gdb_lines,
-            f"关键点动态出现：{'、'.join(keypoints) if keypoints else '无'}",
         ),
         table_data=table(["阶段", "内存片十六进制摘录"], hex_rows or [["（无）", "-"]]),
     )
@@ -103,6 +115,31 @@ def run_dynamic(sample_id: str) -> dict:
             "keypoints": keypoints,
             "events": events,
             "elapsed_ms": elapsed_ms,
+            "exit_code": proc.returncode,
         }
     )
+    # 裁决面就绪时，按当前拨盘把切片与标记落成一份账本；
+    # 迹页与还原页都从同一份 delivered_* 取字。
+    out = resolve_if_ready(out)
+    body = out.get("delivered_body", out.get("payload")) or ""
+    shown_kp = out.get("delivered_keypoints", out.get("keypoints")) or []
+    conflict = bool(out.get("authority_conflict"))
+    auth = out.get("authority_label") or "未裁决"
+    # 裁决后：只要对外正文落得下（哪怕标记侧被截断、靠切片拼回）就算动态成功
+    out["ok"] = proc.returncode == 0 and bool(body)
+    summary = (
+        f"{meta['name']} 动态跑完，退出码 {proc.returncode}，耗时 {elapsed_ms} ms；"
+        f"捕获阶段 {len(events)} 个；荷载{'已出现' if body else '未出现'}；"
+        f"裁决：{auth}（{'冲突' if conflict else '一致'}）"
+    )
+    out["summary"] = summary
+    out["lines"] = lines_of(
+        f"运行编号 {run_id}",
+        f"标准输出：{(proc.stdout or '').strip() or '（空）'}",
+        *gdb_lines,
+        f"对外正文（{auth}）：{body or '（空）'}",
+        f"关键点（{auth}）：{'、'.join(shown_kp) if shown_kp else '无'}",
+        *(f"冲突作废：{'、'.join(out.get('discarded_markers') or [])}" if conflict else []),
+    )
     return out
+
